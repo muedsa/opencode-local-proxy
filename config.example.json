@@ -1,0 +1,40 @@
+{
+	"listen": {
+		"host": "127.0.0.1",
+		"port": 8787
+	},
+	"upstream": {
+		"baseUrl": "https://opencode.ai/inference/go",
+		"apiKey": "",
+		"timeoutMs": 600000,
+		"userAgent": "opencode-local-proxy/0.1.0"
+	},
+	"session": {
+		"hintHeaders": [
+			"x-session-id",
+			"x-conversation-id",
+			"x-chat-id",
+			"x-thread-id"
+		],
+		"bodyKeys": [
+			"metadata.session_id",
+			"metadata.user_id",
+			"session_id",
+			"conversation_id",
+			"user"
+		]
+	},
+	"cors": {
+		"origins": ["*"]
+	},
+	"limits": {
+		"maxBodyBytes": 33554432
+	},
+	"tools": [
+		{
+			"name": "example-web-tool",
+			"key": "sk-ocproxy-0000000000000000000000000000000000000000",
+			"enabled": false
+		}
+	]
+}

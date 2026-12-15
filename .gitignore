@@ -1,0 +1,9 @@
+# 本地配置含 OpenCode 上游 key 与工具 key，不要提交
+config.json
+config.*.json
+!config.example.json
+
+node_modules/
+dist/
+*.log
+.env

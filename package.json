@@ -1,0 +1,38 @@
+{
+	"name": "opencode-local-proxy",
+	"version": "0.1.0",
+	"private": true,
+	"license": "MIT",
+	"description": "Local OpenCode API proxy for small tools and web apps: per-tool keys and automatic x-opencode-session injection",
+	"author": "MUEDSA",
+	"type": "module",
+	"engines": {
+		"node": ">=20.19.0"
+	},
+	"bin": {
+		"opencode-local-proxy": "./dist/cli.js"
+	},
+	"scripts": {
+		"clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+		"build": "pnpm clean && tsc -p tsconfig.build.json",
+		"dev": "node src/cli.ts serve",
+		"start": "node dist/cli.js serve",
+		"init": "node dist/cli.js init",
+		"test": "node --test",
+		"typecheck": "tsc --noEmit",
+		"format": "biome check --write",
+		"prepack": "pnpm build"
+	},
+	"files": [
+		"dist",
+		"config.example.json",
+		".env.example",
+		"README.md"
+	],
+	"devDependencies": {
+		"@biomejs/biome": "2.6.11",
+		"@types/node": "24.19.5",
+		"typescript": "7.0.2"
+	},
+	"packageManager": "pnpm@12.29.0"
+}
