@@ -30,6 +30,11 @@
 	"limits": {
 		"maxBodyBytes": 33554432
 	},
+	"stats": {
+		"enabled": true,
+		"file": "data/usage.jsonl",
+		"injectStreamUsage": true
+	},
 	"tools": [
 		{
 			"name": "example-web-tool",

@@ -33,6 +33,7 @@ interface PrefixRoute {
 export type RouteResult =
 	| { kind: "health" }
 	| { kind: "info" }
+	| { kind: "stats" }
 	| { kind: "not-found"; family: ApiFamily }
 	| { kind: "method-not-allowed"; family: ApiFamily; allow: readonly string[] }
 	| {
@@ -195,6 +196,16 @@ export function routeRequest(method: string, pathname: string): RouteResult {
 	}
 	if (clean === "/" || clean === "/info") {
 		return { kind: "info" };
+	}
+	if (clean === "/stats") {
+		if (method !== "GET" && method !== "HEAD") {
+			return {
+				kind: "method-not-allowed",
+				family: "openai",
+				allow: ["GET", "HEAD"],
+			};
+		}
+		return { kind: "stats" };
 	}
 
 	const matched = matchProxyRoute(clean);

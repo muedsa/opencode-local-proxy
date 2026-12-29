@@ -27,10 +27,10 @@ HTTP 400
 
 ## 快速开始
 
-运行构建产物需要 Node.js >= 20.19；直接运行 TypeScript 源码需要 Node.js >= 24。包管理器使用 pnpm 12.29（`package.json` 的 `packageManager` 已锁定版本）。运行时零第三方依赖；`typescript`、`@types/node`、`@biomejs/biome` 只是 devDependencies。
+运行构建产物需要 Node.js >= 20.19；直接运行 TypeScript 源码需要 Node.js >= 24。包管理器使用 pnpm 12.29（`package.json` 的 `packageManager` 已锁定版本）。运行依赖只有 `ink` 和 `react`（终端状态面板用）；`typescript`、`@types/node`、`@types/react`、`@biomejs/biome` 是 devDependencies。
 
 ```powershell
-pnpm install      # 安装构建/检查工具（运行时零依赖）
+pnpm install      # 安装运行与开发依赖
 
 # 1. 编译到 dist/
 pnpm build
@@ -51,6 +51,8 @@ pnpm start
 ```
 
 开发时也可以跳过构建，直接运行 TypeScript 源码：`pnpm dev`（或 `node src/cli.ts serve`，需要 Node 24+）。
+
+在有 TTY 的终端里，`pnpm start` / `pnpm dev` 默认显示 Ink 实时状态面板；非 TTY（管道、CI）会自动回退为请求日志；`--no-dashboard` 可强制日志模式。
 
 启动后会打印：
 
@@ -196,6 +198,11 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 	},
 	"cors": { "origins": ["*"] },
 	"limits": { "maxBodyBytes": 33554432 },
+	"stats": {
+		"enabled": true,
+		"file": "data/usage.jsonl",
+		"injectStreamUsage": true
+	},
 	"tools": [{ "name": "my-web-tool", "key": "sk-ocproxy-...", "enabled": true }]
 }
 ```
@@ -211,6 +218,9 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `session.bodyKeys`            | 参加会话派生的请求体字段（点号路径），按顺序取第一个非空值                                                     |
 | `cors.origins`                | 允许的网页来源，`["*"]` 表示全部；也可写 `["https://tool.example"]`                                            |
 | `limits.maxBodyBytes`         | 请求体上限，默认 32 MiB                                                                                        |
+| `stats.enabled`               | 是否记录用量统计，默认 `true`                                                                                  |
+| `stats.file`                  | 统计 JSONL 文件路径，默认 `data/usage.jsonl`（相对当前工作目录）                                               |
+| `stats.injectStreamUsage`     | 是否给流式 Chat Completions 自动补 `stream_options.include_usage`，默认 `true`                                 |
 | `tools`                       | 工具列表；`enabled: false` 可临时停用而不删除 key                                                              |
 
 环境变量（进程变量与 `.env`）覆盖配置文件：
@@ -228,7 +238,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 ## 环境变量与 .env
 
-`serve`、`check`、`key` 命令启动时会自动读取工作目录的 `.env`。解析使用 Node 内置实现，支持注释、引号和 `export` 前缀：
+`serve`、`check`、`key`、`stats` 命令启动时会自动读取工作目录的 `.env`。解析使用 Node 内置实现，支持注释、引号和 `export` 前缀：
 
 ```bash
 cp .env.example .env
@@ -249,6 +259,38 @@ OPENCODE_API_KEY=oc_sk_...
 
 `.env` 已在 `.gitignore` 中；不要把上游 key 提交到仓库。
 
+## 用量统计
+
+代理会在**透传响应的同时**旁路解析推理请求的 usage，按工具 key、模型、日期累计；不会保存 prompt 或响应内容。数据默认写入 `data/usage.jsonl`（`data/` 已加入 `.gitignore`），可在 `stats.file` 修改或设 `stats.enabled: false` 关闭。
+
+### 统计口径
+
+| 字段                              | 含义                                                                                                           |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `requests`                        | 已进入上游转发的推理请求次数（含上游 4xx/5xx、超时与客户端中止；被代理提前拒绝的鉴权失败、请求体超限等不计入） |
+| `ok` / `failed` / `aborted`       | 成功（完整返回且状态码 < 400）/ 失败 / 客户端中止                                                              |
+| `usageRequests`                   | 拿到 usage 的请求数                                                                                            |
+| `uncachedInput`                   | 未缓存输入：`opencode.tokens.input`（不含缓存写入/读取）                                                       |
+| `cacheRead`                       | 缓存读取：`opencode.tokens.cache_read`                                                                         |
+| `cacheWrite`                      | 缓存写入：`cache_write_5m + cache_write_1h`；另有 `cacheWrite5m`、`cacheWrite1h` 明细                          |
+| `output` / `reasoning`            | 输出（含推理）/ 其中的推理 tokens（`opencode.tokens.reasoning`）                                               |
+| `total`                           | `uncachedInput + output + cacheRead + cacheWrite`                                                              |
+| `cacheHitRate`                    | `cacheRead / (uncachedInput + cacheRead + cacheWrite)`，输入侧为 0 时为 `null`                                 |
+| `cacheHitRequests`                | 至少有缓存读取的请求数                                                                                         |
+| `cost` / `listCost` / `allowance` | 上游返回的实际费用 / 列表价 / Go 用量额度（美元）；`costKnownRequests` 为有费用数据的请求数                    |
+| `byKey`                           | 按工具 key 汇总的同一组指标，含 `tool`（工具名）与 `keyMask`（脱敏 key）                                       |
+| `byModel` / `byDay`               | 按模型 / 本地日期（`YYYY-MM-DD`）汇总                                                                          |
+
+优先使用上游的 `usage.opencode.tokens`；缺失时按 OpenAI Chat / Responses、Anthropic Messages、Gemini 的 usage 字段回退归一化。流式 Chat Completions 默认自动补 `stream_options.include_usage: true`（客户端显式传 `false` 时不覆盖；可用 `stats.injectStreamUsage: false` 全局关闭）；Responses、Anthropic、Gemini 的流式 usage 直接从各自事件采集。
+
+### 三种查看方式
+
+1. **终端状态面板（Ink）**：在 TTY 终端里运行 `pnpm start` / `pnpm dev`，默认显示实时状态框，每 1 秒刷新：监听/上游/工具信息、请求次数与成功/失败/中止、未缓存输入/缓存读取/缓存写入/输出/推理/合计、缓存命中率、费用，按工具 key 汇总以及最近请求。`Ctrl+C` 退出；`--no-dashboard` 或 `--quiet` 关闭面板；非 TTY 自动使用普通请求日志。面板运行时使用 `ink` + `react`（仅有的运行时第三方依赖）。
+2. **HTTP JSON**：`GET /stats`（仅本机回环地址可访问，不发送 CORS 头；支持 `?days=N` 与 `?tool=<工具名或脱敏 key>`）。返回 `{ enabled, generatedAt, days, tool, totals, byKey, byModel, byDay }`；无效 `days` 返回 `400`。
+3. **CLI**：`node dist/cli.js stats [--days N] [--tool 工具名或脱敏key] [--key ...] [--json]`；默认输出可读表格，`--json` 与 `/stats` 结构相同并额外带 `file`。
+
+统计文件没有自动轮转/清理；需要清零时停止代理后删除 `data/usage.jsonl`。写入失败只记错误日志，不影响代理转发。
+
 ## CLI
 
 ```text
@@ -259,12 +301,14 @@ node dist/cli.js key list [--json]
 node dist/cli.js key show <名称> [--json]
 node dist/cli.js key remove <名称或 key>
 node dist/cli.js check [--online]
+node dist/cli.js stats [--days 天数] [--tool 名称或脱敏key] [--json]
 node dist/cli.js version
 ```
 
 - `key add` 会打印完整 key；配置里保存完整值，`key list` 默认脱敏，`key show` 可查看。
 - `check --online` 会用上游 key 请求一次 `/v1/models`，验证 key 和网络是否可用。
-- `--env-file <路径>` 和 `--no-env` 对 `serve`、`check`、`key` 都有效。
+- `--env-file <路径>` 和 `--no-env` 对 `serve`、`check`、`key`、`stats` 都有效。
+- `serve` 的 `--no-dashboard` 强制使用普通请求日志。
 - `pnpm start` 运行 `dist/cli.js serve`，需要先执行 `pnpm build`；开发时可直接用 `node src/cli.ts ...`（Node 24+）。
 
 ## 端点
@@ -281,6 +325,7 @@ node dist/cli.js version
 | `GET /v1/usage`                                                  | `/v1/usage`                              | Go 用量（rolling / weekly / monthly）                |
 | `GET /healthz`                                                   | 无                                       | 本地健康检查（无需鉴权）                             |
 | `GET /`                                                          | 无                                       | 接入信息与工具列表（key 脱敏）                       |
+| `GET /stats`                                                     | 无                                       | 本地用量统计 JSON（仅本机；`days`、`tool` 过滤）     |
 
 `Authorization: Bearer <key>`、`x-api-key`、`api-key`、`x-goog-api-key`、`?key=` / `?api_key=` 都可以用来提交工具 key；工具 key 不会转发给上游，`?key=` 也会从上游 URL 中删除。
 
@@ -332,8 +377,11 @@ src/session.ts   x-opencode-session 派生
 src/router.ts    客户端路径 -> 上游路径映射
 src/errors.ts    按 API 家族的错误结构
 src/env.ts       .env 加载
+src/usage.ts     usage 旁路解析与归一化（JSON / SSE / include_usage）
+src/stats.ts     JSONL 用量记录、按 key/模型/日期聚合
+src/dashboard.ts Ink 终端状态面板
 src/server.ts    HTTP 代理、鉴权、CORS、SSE 透传
-src/cli.ts       serve / init / key / check
+src/cli.ts       serve / init / key / check / stats
 test/            单元测试与代理集成测试（.ts）
 dist/            tsc 构建产物（已 gitignore）
 tsconfig.json    类型检查配置（noEmit，含 test）
@@ -347,14 +395,14 @@ pnpm build
 node dist/cli.js serve --config config.json
 ```
 
-构建产物在 `dist/`（入口 `dist/cli.js`），发布/部署时带上 `dist/`、`package.json` 以及 `config.json`（或 `.env`）即可，运行时需要 Node.js >= 20.19。`pnpm pack` 会通过 `prepack` 自动先构建。
+构建产物在 `dist/`（入口 `dist/cli.js`），发布/部署时带上 `dist/`、`package.json`、`pnpm-lock.yaml` 以及 `config.json`（或 `.env`），执行 `pnpm install --prod` 安装 `ink` / `react` 后运行。运行时需要 Node.js >= 20.19。`pnpm pack` 会通过 `prepack` 自动先构建。
 
 ## 设计取舍（最小版）
 
-按需求只做“鉴权转发 + session 注入”，刻意没有实现：
+按需求只做“鉴权转发 + session 注入 + 用量统计”，刻意没有实现：
 
 - 模型白名单 / 模型别名；
-- 按 key 的用量统计、限额、账单；
+- 用量限额/预算拦截与账单（只记录与汇总，不阻止请求）；
 - 请求重试、多上游 key 轮换、协议互转；
 - WebSocket、管理后台。
 

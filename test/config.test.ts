@@ -63,6 +63,35 @@ test("defaultConfig 提供可用默认值", () => {
 	assert.equal(config.upstream.apiKey, "");
 	assert.deepEqual(config.tools, []);
 	assert.deepEqual(config.cors.origins, ["*"]);
+	assert.deepEqual(config.stats, {
+		enabled: true,
+		file: "data/usage.jsonl",
+		injectStreamUsage: true,
+	});
+});
+
+test("normalizeConfig 支持并校验 stats 配置", () => {
+	const config = normalizeConfig({
+		stats: {
+			enabled: false,
+			file: "tmp/usage.jsonl",
+			injectStreamUsage: false,
+		},
+	});
+	assert.deepEqual(config.stats, {
+		enabled: false,
+		file: "tmp/usage.jsonl",
+		injectStreamUsage: false,
+	});
+	assert.throws(
+		() => normalizeConfig({ stats: { enabled: "yes" } }),
+		/stats\.enabled/,
+	);
+	assert.throws(
+		() => normalizeConfig({ stats: { injectStreamUsage: "yes" } }),
+		/injectStreamUsage/,
+	);
+	assert.throws(() => normalizeConfig({ stats: { file: "" } }), /stats\.file/);
 });
 
 test("normalizeConfig 校验并规范化字段", () => {

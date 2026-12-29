@@ -35,6 +35,18 @@ import {
 	SESSION_SOURCE_HEADER,
 	type SessionResult,
 } from "./session.ts";
+import {
+	localDay,
+	readUsageRecords,
+	StatsRecorder,
+	summarizeUsage,
+} from "./stats.ts";
+import {
+	createUsageCapture,
+	ensureChatStreamUsage,
+	isRecord,
+	type NormalizedUsage,
+} from "./usage.ts";
 
 const HOP_BY_HOP = new Set([
 	"connection",
@@ -110,6 +122,7 @@ export interface ProxyHandlerOptions {
 	toolIndex?: Map<string, ToolConfig>;
 	logger?: ProxyLogger;
 	publicUrl?: string | (() => string);
+	statsRecorder?: StatsRecorder | null;
 }
 
 export interface ProxyHandle {
@@ -324,6 +337,35 @@ function buildUpstreamUrl(
 	return target;
 }
 
+function extractRequestModel(
+	parsedBody: unknown,
+	pathname: string,
+): string | null {
+	if (
+		isRecord(parsedBody) &&
+		typeof parsedBody.model === "string" &&
+		parsedBody.model.trim() !== ""
+	) {
+		return parsedBody.model;
+	}
+	const match = /\/models\/([^/:]+)/.exec(pathname);
+	if (match) {
+		try {
+			return decodeURIComponent(match[1]);
+		} catch {
+			return match[1];
+		}
+	}
+	return null;
+}
+
+function isStreamingRequest(parsedBody: unknown, pathname: string): boolean {
+	return (
+		(isRecord(parsedBody) && parsedBody.stream === true) ||
+		pathname.includes(":streamGenerateContent")
+	);
+}
+
 function mergeResponseHeaders(
 	upstreamHeaders: IncomingHttpHeaders,
 	extraHeaders: Record<string, string>,
@@ -352,6 +394,13 @@ function describeError(err: unknown): string {
 	return String(err);
 }
 
+interface ForwardOutcome {
+	status: number | null;
+	usage: NormalizedUsage | null;
+	aborted: boolean;
+	completed: boolean;
+}
+
 interface ForwardArgs {
 	res: ServerResponse;
 	target: URL;
@@ -362,6 +411,7 @@ interface ForwardArgs {
 	family: ApiFamily;
 	extraResponseHeaders: Record<string, string>;
 	logger: ProxyLogger;
+	observeUsage: boolean;
 }
 
 function forward({
@@ -374,8 +424,15 @@ function forward({
 	family,
 	extraResponseHeaders,
 	logger,
-}: ForwardArgs): Promise<void> {
-	return new Promise<void>((resolve) => {
+	observeUsage,
+}: ForwardArgs): Promise<ForwardOutcome> {
+	return new Promise<ForwardOutcome>((resolve) => {
+		const outcome: ForwardOutcome = {
+			status: null,
+			usage: null,
+			aborted: false,
+			completed: false,
+		};
 		let settled = false;
 		let gotResponse = false;
 		let clientClosed = false;
@@ -384,15 +441,18 @@ function forward({
 		const finish = (): void => {
 			if (settled) return;
 			settled = true;
-			resolve();
+			if (clientClosed) outcome.aborted = true;
+			resolve(outcome);
 		};
 
 		const fail = (status: number, message: string, code: string): void => {
+			outcome.status = status;
 			if (res.headersSent) {
 				res.destroy();
 				finish();
 				return;
 			}
+			outcome.completed = true;
 			const payload = Buffer.from(
 				JSON.stringify(errorBody(family, status, message, { code })),
 			);
@@ -413,11 +473,13 @@ function forward({
 			gotResponse = true;
 			if (clientClosed || res.destroyed) {
 				upstreamRes.resume();
+				outcome.aborted = true;
 				finish();
 				return;
 			}
 
 			const status = upstreamRes.statusCode ?? 502;
+			outcome.status = status;
 			const responseHeaders = mergeResponseHeaders(
 				upstreamRes.headers,
 				extraResponseHeaders,
@@ -440,14 +502,29 @@ function forward({
 			) {
 				upstreamRes.resume();
 				res.end();
+				outcome.completed = true;
 				finish();
 				return;
 			}
 
 			res.flushHeaders();
-			pipeline(upstreamRes, res).then(
-				() => finish(),
+			const capture = observeUsage
+				? createUsageCapture(
+						headerValue(upstreamRes.headers, "content-type"),
+						headerValue(upstreamRes.headers, "content-encoding"),
+					)
+				: null;
+			const upload = capture
+				? pipeline(upstreamRes, capture.stream, res)
+				: pipeline(upstreamRes, res);
+			upload.then(
+				() => {
+					outcome.usage = capture?.finish() ?? null;
+					outcome.completed = true;
+					finish();
+				},
 				(err: unknown) => {
+					capture?.finish();
 					const code =
 						err instanceof Error
 							? (err as NodeJS.ErrnoException).code
@@ -516,6 +593,12 @@ export function createRequestHandler(
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
 	const toolIndex = options.toolIndex ?? createToolIndex(config);
 	const logger = options.logger ?? defaultLogger;
+	const statsRecorder =
+		options.statsRecorder !== undefined
+			? options.statsRecorder
+			: config.stats.enabled
+				? new StatsRecorder(config.stats.file, logger)
+				: null;
 	const configuredPublicUrl = options.publicUrl;
 	const getPublicUrl: () => string =
 		typeof configuredPublicUrl === "function"
@@ -555,12 +638,13 @@ export function createRequestHandler(
 			status: number,
 			payload: unknown,
 			extraHeaders: Record<string, string> = {},
+			includeCors = true,
 		): void => {
 			const payloadBuffer = Buffer.from(JSON.stringify(payload));
 			res.writeHead(status, {
 				"content-type": "application/json; charset=utf-8",
 				"content-length": String(payloadBuffer.length),
-				...cors,
+				...(includeCors ? cors : {}),
 				...extraHeaders,
 			});
 			res.end(payloadBuffer);
@@ -631,6 +715,10 @@ export function createRequestHandler(
 						gemini: publicUrl,
 					},
 					endpoints: PROXY_ENDPOINTS,
+					stats: {
+						enabled: config.stats.enabled,
+						endpoint: `${publicUrl}/stats`,
+					},
 					session: {
 						header: SESSION_HEADER,
 						hintHeaders: config.session.hintHeaders,
@@ -645,6 +733,40 @@ export function createRequestHandler(
 							}))
 						: { total: config.tools.length, enabled: toolIndex.size },
 				});
+				return;
+			}
+
+			if (route.kind === "stats") {
+				if (!isLoopback(req.socket.remoteAddress)) {
+					sendError(403, "用量统计只允许从本机访问", { code: "forbidden" });
+					return;
+				}
+				const daysValue = url.searchParams.get("days");
+				let days: number | undefined;
+				if (daysValue !== null && daysValue !== "") {
+					const parsedDays = Number(daysValue);
+					if (
+						!Number.isInteger(parsedDays) ||
+						parsedDays < 1 ||
+						parsedDays > 36_500
+					) {
+						sendError(400, "days 参数必须是 1 到 36500 之间的整数", {
+							code: "invalid_days",
+						});
+						return;
+					}
+					days = parsedDays;
+				}
+				const toolFilter = url.searchParams.get("tool") || undefined;
+				if (statsRecorder) await statsRecorder.flush();
+				const records = await readUsageRecords(config.stats.file);
+				const summary = summarizeUsage(records, { days, tool: toolFilter });
+				sendJson(
+					200,
+					{ enabled: config.stats.enabled, ...summary },
+					{ "cache-control": "no-store" },
+					false,
+				);
 				return;
 			}
 
@@ -689,6 +811,7 @@ export function createRequestHandler(
 				return;
 			}
 			state.tool = tool.name;
+			const trackUsage = method === "POST" && statsRecorder !== null;
 
 			const declaredLength = Number(req.headers["content-length"]);
 			if (
@@ -724,7 +847,23 @@ export function createRequestHandler(
 				return;
 			}
 
-			const parsedBody = parseJsonBody(body, req.headers["content-type"]);
+			let parsedBody = parseJsonBody(body, req.headers["content-type"]);
+			let upstreamBody = body;
+			if (
+				trackUsage &&
+				config.stats.injectStreamUsage &&
+				route.family === "openai" &&
+				route.upstreamPath.endsWith("/chat/completions")
+			) {
+				const patched = ensureChatStreamUsage(parsedBody);
+				if (patched !== parsedBody) {
+					parsedBody = patched;
+					const serialized = JSON.stringify(parsedBody);
+					if (serialized !== undefined) {
+						upstreamBody = Buffer.from(serialized, "utf8");
+					}
+				}
+			}
 			const session = deriveSession({
 				toolName: tool.name,
 				headers: req.headers,
@@ -738,7 +877,7 @@ export function createRequestHandler(
 				config,
 				req,
 				method,
-				body,
+				body: upstreamBody,
 				session,
 			});
 			const target = buildUpstreamUrl(
@@ -748,12 +887,12 @@ export function createRequestHandler(
 			);
 			state.upstream = target.pathname;
 
-			await forward({
+			const outcome = await forward({
 				res,
 				target,
 				method,
 				headers: upstreamHeaders,
-				body,
+				body: upstreamBody,
 				timeoutMs: config.upstream.timeoutMs,
 				family: route.family,
 				extraResponseHeaders: {
@@ -762,7 +901,29 @@ export function createRequestHandler(
 					[SESSION_SOURCE_HEADER]: session.source,
 				},
 				logger,
+				observeUsage: trackUsage,
 			});
+			if (trackUsage && statsRecorder) {
+				const completedAt = new Date();
+				await statsRecorder.record({
+					ts: completedAt.toISOString(),
+					day: localDay(completedAt),
+					tool: tool.name,
+					keyMask: maskKey(tool.key),
+					model: extractRequestModel(parsedBody, url.pathname),
+					api: route.family,
+					stream: isStreamingRequest(parsedBody, url.pathname),
+					status: outcome.status,
+					ok:
+						outcome.completed &&
+						!outcome.aborted &&
+						outcome.status !== null &&
+						outcome.status < 400,
+					aborted: outcome.aborted,
+					durationMs: Math.round(performance.now() - started),
+					usage: outcome.usage,
+				});
+			}
 		} catch (err) {
 			if (err instanceof HttpError) {
 				if (!res.headersSent) {
@@ -791,8 +952,17 @@ export async function startProxy(
 ): Promise<ProxyHandle> {
 	let boundUrl: string | null = null;
 	const fallbackPublicUrl = options.publicUrl;
+	const logger = options.logger ?? defaultLogger;
+	const statsRecorder =
+		options.statsRecorder !== undefined
+			? options.statsRecorder
+			: config.stats.enabled
+				? new StatsRecorder(config.stats.file, logger)
+				: null;
 	const handler = createRequestHandler(config, {
 		...options,
+		logger,
+		statsRecorder,
 		publicUrl: (): string => {
 			if (boundUrl) return boundUrl;
 			if (typeof fallbackPublicUrl === "function") return fallbackPublicUrl();
@@ -843,6 +1013,7 @@ export async function startProxy(
 			await new Promise<void>((resolve) => {
 				server.close(() => resolve());
 			});
+			await statsRecorder?.flush();
 		},
 	};
 }

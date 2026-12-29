@@ -225,3 +225,140 @@ test("未知命令与 version", async () => {
 	assert.equal(await main(["nope"], bad), 2);
 	assert.match(bad.errors(), /未知命令/);
 });
+
+function statsRecord(
+	overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+	return {
+		ts: "2026-12-29T10:00:00.000Z",
+		day: "2026-12-29",
+		tool: "web-tool",
+		keyMask: "sk-ocproxy-…abcd",
+		model: "glm-5.3",
+		api: "openai",
+		stream: false,
+		status: 200,
+		ok: true,
+		aborted: false,
+		durationMs: 123,
+		usage: {
+			uncachedInput: 100,
+			output: 50,
+			reasoning: 10,
+			cacheRead: 200,
+			cacheWrite: 20,
+			cacheWrite5m: 5,
+			cacheWrite1h: 15,
+			total: 370,
+			cost: 0.5,
+			listCost: 1,
+			allowance: 0.2,
+			estimated: false,
+			billingSource: "go",
+			source: "opencode",
+		},
+		...overrides,
+	};
+}
+
+test("stats 命令输出按 key 汇总的 JSON 报告", async (t) => {
+	const dir = await tempDir(t);
+	const configPath = join(dir, "config.json");
+	const usageFile = join(dir, "usage.jsonl");
+	await writeFile(
+		configPath,
+		JSON.stringify({ stats: { enabled: true, file: usageFile } }),
+		"utf8",
+	);
+	await writeFile(
+		usageFile,
+		`${JSON.stringify(statsRecord())}\n${JSON.stringify(
+			statsRecord({
+				tool: "other-tool",
+				keyMask: "sk-ocproxy-…ef01",
+				model: "kimi-k3",
+			}),
+		)}\n`,
+		"utf8",
+	);
+
+	const io = memoryIO();
+	assert.equal(await main(["stats", "--config", configPath, "--json"], io), 0);
+	const report = JSON.parse(io.output());
+	assert.equal(report.enabled, true);
+	assert.equal(report.file, usageFile);
+	assert.equal(report.totals.requests, 2);
+	assert.equal(report.totals.total, 740);
+	assert.equal(report.totals.cacheRead, 400);
+	assert.equal(report.totals.cacheWrite, 40);
+	assert.equal(report.totals.cost, 1);
+	assert.equal(report.byKey.length, 2);
+	const web = report.byKey.find(
+		(group: { tool: string }) => group.tool === "web-tool",
+	);
+	assert.ok(web);
+	assert.equal(web.keyMask, "sk-ocproxy-…abcd");
+	assert.equal(web.requests, 1);
+	assert.equal(web.total, 370);
+});
+
+test("stats 命令输出可读表格并支持按工具筛选与非法 --days", async (t) => {
+	const dir = await tempDir(t);
+	const configPath = join(dir, "config.json");
+	const usageFile = join(dir, "usage.jsonl");
+	await writeFile(
+		configPath,
+		JSON.stringify({ stats: { enabled: true, file: usageFile } }),
+		"utf8",
+	);
+	await writeFile(
+		usageFile,
+		`${JSON.stringify(statsRecord())}\n${JSON.stringify(
+			statsRecord({
+				tool: "other-tool",
+				keyMask: "sk-ocproxy-…ef01",
+				model: "kimi-k3",
+			}),
+		)}\n`,
+		"utf8",
+	);
+
+	const textIo = memoryIO();
+	assert.equal(await main(["stats", "--config", configPath], textIo), 0);
+	assert.match(textIo.output(), /用量统计/);
+	assert.match(textIo.output(), /请求次数/);
+	assert.match(textIo.output(), /未缓存输入/);
+	assert.match(textIo.output(), /缓存读取/);
+	assert.match(textIo.output(), /按工具 key/);
+	assert.match(textIo.output(), /web-tool/);
+
+	const filterIo = memoryIO();
+	assert.equal(
+		await main(
+			["stats", "--config", configPath, "--tool", "other-tool", "--json"],
+			filterIo,
+		),
+		0,
+	);
+	const filtered = JSON.parse(filterIo.output());
+	assert.equal(filtered.totals.requests, 1);
+	assert.equal(filtered.byKey.length, 1);
+	assert.equal(filtered.byKey[0].tool, "other-tool");
+
+	const keyFilterIo = memoryIO();
+	assert.equal(
+		await main(
+			["stats", "--config", configPath, "--key", "web-tool", "--json"],
+			keyFilterIo,
+		),
+		0,
+	);
+	assert.equal(JSON.parse(keyFilterIo.output()).byKey[0].tool, "web-tool");
+
+	const badDays = memoryIO();
+	assert.equal(
+		await main(["stats", "--config", configPath, "--days", "0"], badDays),
+		2,
+	);
+	assert.match(badDays.errors(), /--days/);
+});

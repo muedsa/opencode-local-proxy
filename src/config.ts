@@ -55,6 +55,12 @@ export interface LimitsConfig {
 	maxBodyBytes: number;
 }
 
+export interface StatsConfig {
+	enabled: boolean;
+	file: string;
+	injectStreamUsage: boolean;
+}
+
 export interface ToolConfig {
 	name: string;
 	key: string;
@@ -67,6 +73,7 @@ export interface ProxyConfig {
 	session: SessionConfig;
 	cors: CorsConfig;
 	limits: LimitsConfig;
+	stats: StatsConfig;
 	tools: ToolConfig[];
 }
 
@@ -102,6 +109,11 @@ export function defaultConfig(): ProxyConfig {
 		},
 		cors: { origins: ["*"] },
 		limits: { maxBodyBytes: DEFAULT_MAX_BODY_BYTES },
+		stats: {
+			enabled: true,
+			file: "data/usage.jsonl",
+			injectStreamUsage: true,
+		},
 		tools: [],
 	};
 }
@@ -503,6 +515,27 @@ export function normalizeConfig(
 					max: 1024 * 1024 * 1024,
 				},
 			);
+		}
+	}
+
+	if (root.stats !== undefined) {
+		const stats = asObject(root.stats, "stats");
+		if (stats.enabled !== undefined) {
+			if (typeof stats.enabled !== "boolean") {
+				throw new ConfigError("stats.enabled 必须是布尔值");
+			}
+			config.stats.enabled = stats.enabled;
+		}
+		if (stats.file !== undefined) {
+			config.stats.file = asString(stats.file, "stats.file", {
+				maxLength: 4096,
+			});
+		}
+		if (stats.injectStreamUsage !== undefined) {
+			if (typeof stats.injectStreamUsage !== "boolean") {
+				throw new ConfigError("stats.injectStreamUsage 必须是布尔值");
+			}
+			config.stats.injectStreamUsage = stats.injectStreamUsage;
 		}
 	}
 

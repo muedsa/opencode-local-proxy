@@ -18,14 +18,21 @@ import {
 	saveConfig,
 	VERSION,
 } from "./config.ts";
+import { StatusDashboard } from "./dashboard.ts";
 import { type EnvInfo, loadEnvFile } from "./env.ts";
 import { type ProxyLogger, startProxy } from "./server.ts";
+import { readUsageRecords, summarizeUsage, type UsageTotals } from "./stats.ts";
 
 type FlagValue = string | boolean;
 type Flags = Record<string, FlagValue | undefined>;
 
 export interface CliIO {
-	stdout: { write(chunk: string): unknown };
+	stdout: {
+		write(chunk: string): unknown;
+		isTTY?: boolean;
+		columns?: number;
+		rows?: number;
+	};
 	stderr: { write(chunk: string): unknown };
 }
 
@@ -132,6 +139,66 @@ function formatTable(
 	].join("\n");
 }
 
+function formatCount(value: number): string {
+	return Math.round(value).toLocaleString("en-US");
+}
+
+function formatRate(rate: number | null): string {
+	return rate === null ? "—" : `${(rate * 100).toFixed(1)}%`;
+}
+
+function formatCost(value: number | null): string {
+	if (value === null) return "—";
+	if (value === 0) return "$0";
+	const digits = Math.abs(value) < 0.001 ? 8 : 6;
+	return `$${value.toFixed(digits).replace(/0+$/, "").replace(/\.$/, "")}`;
+}
+
+const USAGE_NUMERIC_HEADERS = [
+	"REQ",
+	"OK",
+	"FAIL",
+	"ABORT",
+	"UNCACHED",
+	"CACHE_READ",
+	"CACHE_WRITE",
+	"OUTPUT",
+	"REASON",
+	"TOTAL",
+	"HIT%",
+	"COST",
+];
+
+function usageRow(group: UsageTotals): string[] {
+	return [
+		String(group.requests),
+		String(group.ok),
+		String(group.failed),
+		String(group.aborted),
+		formatCount(group.uncachedInput),
+		formatCount(group.cacheRead),
+		formatCount(group.cacheWrite),
+		formatCount(group.output),
+		formatCount(group.reasoning),
+		formatCount(group.total),
+		formatRate(group.cacheHitRate),
+		group.costKnownRequests > 0 ? formatCost(group.cost) : "—",
+	];
+}
+
+function parseDaysFlag(flags: Flags): number | undefined {
+	const raw = flags.days;
+	if (raw === undefined) return undefined;
+	if (typeof raw !== "string" || !/^\d+$/.test(raw)) {
+		throw new CliError("--days 必须是正整数", 2);
+	}
+	const days = Number(raw);
+	if (!Number.isInteger(days) || days < 1 || days > 36_500) {
+		throw new CliError("--days 必须是 1 到 36500 之间的整数", 2);
+	}
+	return days;
+}
+
 function usageText(): string {
 	return [
 		`${PACKAGE_NAME} ${VERSION}`,
@@ -146,6 +213,7 @@ function usageText(): string {
 		"  key show <名称>        显示完整 key",
 		"  key remove <名称>      删除工具 key",
 		"  check                 检查配置（--online 同时探测上游）",
+		"  stats                 查看 token 用量统计",
 		"  version               显示版本",
 		"  help                  显示帮助",
 		"",
@@ -159,9 +227,15 @@ function usageText(): string {
 		"  --host <地址>         监听地址（默认来自配置）",
 		"  --port <端口>         监听端口（默认来自配置）",
 		"  --quiet               不打印请求日志",
+		"  --no-dashboard        不显示状态面板，改为打印请求日志",
+		"",
+		"stats 选项：",
+		"  --days <天数>          只统计最近 N 天（含今天）",
+		"  --tool <名称或脱敏key>  只统计某个工具",
+		"  --json                输出完整 JSON",
 		"",
 		"上游 key 可通过环境变量 OPENCODE_API_KEY / OPENCODE_GO_API_KEY 提供；",
-		"serve、check、key 命令会自动读取工作目录的 .env。",
+		"serve、check、key、stats 命令会自动读取工作目录的 .env。",
 	].join("\n");
 }
 
@@ -184,12 +258,28 @@ async function commandServe(
 		);
 	}
 
-	const logger: ProxyLogger = flags.quiet
-		? { request() {}, error: (line) => io.stderr.write(`${line}\n`) }
-		: {
-				request: (line) => io.stdout.write(`${line}\n`),
-				error: (line) => io.stderr.write(`${line}\n`),
-			};
+	const isLoopbackBind =
+		config.listen.host === "localhost" ||
+		config.listen.host === "::1" ||
+		config.listen.host === "127.0.0.1" ||
+		config.listen.host.startsWith("127.");
+	let dashboard: StatusDashboard | null = null;
+	const useDashboard =
+		io.stdout.isTTY === true && !flags.quiet && !flags["no-dashboard"];
+	const logger: ProxyLogger = useDashboard
+		? {
+				request() {},
+				error: (line) => {
+					if (dashboard) dashboard.addError(line);
+					else io.stderr.write(`${line}\n`);
+				},
+			}
+		: flags.quiet
+			? { request() {}, error: (line) => io.stderr.write(`${line}\n`) }
+			: {
+					request: (line) => io.stdout.write(`${line}\n`),
+					error: (line) => io.stderr.write(`${line}\n`),
+				};
 
 	const proxy = await startProxy(config, { logger }).catch((err: unknown) => {
 		const code =
@@ -204,38 +294,60 @@ async function commandServe(
 
 	const baseUrl = proxy.url;
 	const enabled = config.tools.filter((tool) => tool.enabled).length;
-	write(io.stdout, `${PACKAGE_NAME} ${VERSION}`);
-	write(io.stdout, `  配置   ${configPath}`);
-	if (envInfo?.loaded) {
-		write(io.stdout, `  环境   ${envLabel(envInfo)}`);
-	}
-	write(io.stdout, `  监听   ${baseUrl}`);
-	write(
-		io.stdout,
-		`  上游   ${config.upstream.baseUrl}（key ${maskKey(config.upstream.apiKey)}）`,
-	);
-	write(io.stdout, `  工具   ${config.tools.length} 个（${enabled} 启用）`);
-	write(io.stdout, `  接入   OpenAI 兼容   ${baseUrl}/v1`);
-	write(io.stdout, `         Anthropic      ${baseUrl}`);
-	write(io.stdout, `         Gemini         ${baseUrl}`);
-	const isLoopbackBind =
-		config.listen.host === "localhost" ||
-		config.listen.host === "::1" ||
-		config.listen.host === "127.0.0.1" ||
-		config.listen.host.startsWith("127.");
-	if (!isLoopbackBind) {
+	const notice = !isLoopbackBind
+		? "代理监听在非回环地址，任何拿到工具 key 的客户端（以及配置为 * 的网页）都能使用你的 OpenCode 额度。"
+		: config.tools.length === 0
+			? `还没有工具 key，运行：node dist/cli.js key add <名称> --config "${configPath}"`
+			: null;
+
+	if (useDashboard) {
+		dashboard = new StatusDashboard(io.stdout, {
+			title: `${PACKAGE_NAME} ${VERSION}`,
+			url: baseUrl,
+			upstream: config.upstream.baseUrl,
+			configPath,
+			envLabel: envInfo?.loaded ? envLabel(envInfo) : null,
+			toolsTotal: config.tools.length,
+			toolsEnabled: enabled,
+			statsEnabled: config.stats.enabled,
+			statsFile: resolve(config.stats.file),
+			notice,
+			refreshMs: 1000,
+		});
+		dashboard.start();
+	} else {
+		write(io.stdout, `${PACKAGE_NAME} ${VERSION}`);
+		write(io.stdout, `  配置   ${configPath}`);
+		if (envInfo?.loaded) {
+			write(io.stdout, `  环境   ${envLabel(envInfo)}`);
+		}
+		write(io.stdout, `  监听   ${baseUrl}`);
 		write(
 			io.stdout,
-			"注意：代理监听在非回环地址，任何拿到工具 key 的客户端（以及配置为 * 的网页）都能使用你的 OpenCode 额度。",
+			`  上游   ${config.upstream.baseUrl}（key ${maskKey(config.upstream.apiKey)}）`,
 		);
-	}
-	if (config.tools.length === 0) {
+		write(io.stdout, `  工具   ${config.tools.length} 个（${enabled} 启用）`);
 		write(
 			io.stdout,
-			`还没有工具 key，运行：node dist/cli.js key add <名称> --config "${configPath}"`,
+			`  统计   ${config.stats.enabled ? `${resolve(config.stats.file)}（GET /stats）` : "已禁用"}`,
 		);
+		write(io.stdout, `  接入   OpenAI 兼容   ${baseUrl}/v1`);
+		write(io.stdout, `         Anthropic      ${baseUrl}`);
+		write(io.stdout, `         Gemini         ${baseUrl}`);
+		if (!isLoopbackBind) {
+			write(
+				io.stdout,
+				"注意：代理监听在非回环地址，任何拿到工具 key 的客户端（以及配置为 * 的网页）都能使用你的 OpenCode 额度。",
+			);
+		}
+		if (config.tools.length === 0) {
+			write(
+				io.stdout,
+				`还没有工具 key，运行：node dist/cli.js key add <名称> --config "${configPath}"`,
+			);
+		}
+		write(io.stdout, "按 Ctrl+C 停止");
 	}
-	write(io.stdout, "按 Ctrl+C 停止");
 
 	await new Promise<void>((resolvePromise) => {
 		const stop = (): void => resolvePromise();
@@ -244,6 +356,7 @@ async function commandServe(
 		if (process.platform === "win32") process.once("SIGBREAK", stop);
 	});
 
+	dashboard?.stop();
 	await proxy.close();
 	write(io.stdout, "已停止");
 	return 0;
@@ -406,6 +519,105 @@ async function commandKey(
 	throw new CliError("用法：key add|list|show|remove", 2);
 }
 
+async function commandStats(flags: Flags, io: CliIO): Promise<number> {
+	const configPath = resolveConfigPath(flagString(flags, "config"));
+	const config = await loadConfig({ filePath: configPath, allowMissing: true });
+	const days = parseDaysFlag(flags);
+	const tool = flagString(flags, "tool") ?? flagString(flags, "key");
+	const filePath = resolve(config.stats.file);
+	const records = await readUsageRecords(filePath);
+	const summary = summarizeUsage(records, { days, tool });
+	const scope = [
+		days === undefined ? "全部" : `最近 ${days} 天`,
+		...(tool === undefined ? [] : [`工具 ${tool}`]),
+	].join(" · ");
+
+	if (flags.json) {
+		write(
+			io.stdout,
+			JSON.stringify(
+				{ enabled: config.stats.enabled, file: filePath, ...summary },
+				null,
+				2,
+			),
+		);
+		return 0;
+	}
+
+	write(io.stdout, `${PACKAGE_NAME} ${VERSION} 用量统计`);
+	write(io.stdout, `  文件   ${filePath}`);
+	write(io.stdout, `  范围   ${scope}`);
+	write(io.stdout, `  生成   ${summary.generatedAt}`);
+	write(io.stdout, "");
+	const totals = summary.totals;
+	write(
+		io.stdout,
+		`请求次数  ${formatCount(totals.requests)}（成功 ${formatCount(totals.ok)} · 失败 ${formatCount(totals.failed)} · 中止 ${formatCount(totals.aborted)} · 有 usage ${formatCount(totals.usageRequests)} · 命中缓存 ${formatCount(totals.cacheHitRequests)}）`,
+	);
+	write(io.stdout, `未缓存输入  ${formatCount(totals.uncachedInput)}`);
+	write(io.stdout, `缓存读取  ${formatCount(totals.cacheRead)}`);
+	write(
+		io.stdout,
+		`缓存写入  ${formatCount(totals.cacheWrite)}（5m ${formatCount(totals.cacheWrite5m)} · 1h ${formatCount(totals.cacheWrite1h)}）`,
+	);
+	write(
+		io.stdout,
+		`输出  ${formatCount(totals.output)}（其中推理 ${formatCount(totals.reasoning)}）`,
+	);
+	write(io.stdout, `Token 合计  ${formatCount(totals.total)}`);
+	write(
+		io.stdout,
+		`缓存命中率  ${formatRate(totals.cacheHitRate)}（缓存读取 ÷ 输入侧 tokens）`,
+	);
+	write(
+		io.stdout,
+		`费用  ${totals.costKnownRequests > 0 ? formatCost(totals.cost) : "—"}（${formatCount(totals.costKnownRequests)} 条有费用数据）｜ list ${formatCost(totals.listCost)} ｜ Go 额度 ${formatCost(totals.allowance)}`,
+	);
+
+	if (summary.totals.requests === 0) {
+		write(io.stdout, "");
+		write(io.stdout, "没有符合条件的用量记录。");
+		return 0;
+	}
+
+	write(io.stdout, "");
+	write(io.stdout, "按工具 key");
+	write(
+		io.stdout,
+		formatTable(
+			["TOOL", "KEY", ...USAGE_NUMERIC_HEADERS],
+			summary.byKey.map((group) => [
+				group.tool,
+				group.keyMask || "—",
+				...usageRow(group),
+			]),
+		),
+	);
+	write(io.stdout, "");
+	write(io.stdout, "按模型");
+	write(
+		io.stdout,
+		formatTable(
+			["MODEL", ...USAGE_NUMERIC_HEADERS],
+			summary.byModel.map((group) => [group.key, ...usageRow(group)]),
+		),
+	);
+	write(io.stdout, "");
+	write(io.stdout, "按天");
+	const dayGroups = summary.byDay.slice(-14);
+	write(
+		io.stdout,
+		formatTable(
+			["DAY", ...USAGE_NUMERIC_HEADERS],
+			dayGroups.map((group) => [group.key, ...usageRow(group)]),
+		),
+	);
+	if (summary.byDay.length > 14) {
+		write(io.stdout, "（仅显示最近 14 天，完整数据用 --json）");
+	}
+	return 0;
+}
+
 async function commandCheck(
 	flags: Flags,
 	io: CliIO,
@@ -427,6 +639,10 @@ async function commandCheck(
 	}
 	const enabled = config.tools.filter((tool) => tool.enabled).length;
 	write(io.stdout, `工具    ${config.tools.length} 个（${enabled} 启用）`);
+	write(
+		io.stdout,
+		`统计    ${config.stats.enabled ? resolve(config.stats.file) : "已禁用"}`,
+	);
 
 	if (flags.online && config.upstream.apiKey) {
 		try {
@@ -472,15 +688,15 @@ export async function main(
 	io?: CliIO,
 ): Promise<number> {
 	const streams: CliIO = io ?? {
-		stdout: { write: (chunk: string) => process.stdout.write(chunk) },
-		stderr: { write: (chunk: string) => process.stderr.write(chunk) },
+		stdout: process.stdout,
+		stderr: process.stderr,
 	};
 	const { positional, flags } = parseArgs(argv);
 	const command = positional[0] ?? "help";
 
 	try {
 		let envInfo: EnvInfo | null = null;
-		if (["serve", "check", "key"].includes(command)) {
+		if (["serve", "check", "key", "stats"].includes(command)) {
 			if (flags["env-file"] && flags["no-env"]) {
 				throw new CliError("--env-file 与 --no-env 不能同时使用", 2);
 			}
@@ -502,6 +718,8 @@ export async function main(
 				return await commandKey(positional.slice(1), flags, streams);
 			case "check":
 				return await commandCheck(flags, streams, envInfo);
+			case "stats":
+				return await commandStats(flags, streams);
 			case "version":
 			case "--version":
 				write(streams.stdout, `${PACKAGE_NAME} ${VERSION}`);

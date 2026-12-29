@@ -1,16 +1,25 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import http, {
 	type IncomingHttpHeaders,
 	type IncomingMessage,
 	type ServerResponse,
 } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { gunzipSync, gzipSync } from "node:zlib";
 
-import { normalizeConfig, type ProxyConfig, VERSION } from "../src/config.ts";
+import {
+	maskKey,
+	normalizeConfig,
+	type ProxyConfig,
+	VERSION,
+} from "../src/config.ts";
 import { type ProxyHandle, startProxy } from "../src/server.ts";
 import { deriveSession } from "../src/session.ts";
+import { readUsageRecords } from "../src/stats.ts";
 
 const TOOL_KEY = "sk-ocproxy-0123456789abcdef0123456789abcdef01234567";
 const UPSTREAM_KEY = "upstream-secret-0001";
@@ -67,6 +76,7 @@ function makeConfig(
 		listen: { host: "127.0.0.1", port: 0 },
 		upstream: { baseUrl: upstreamUrl, apiKey: UPSTREAM_KEY, timeoutMs: 5000 },
 		limits: { maxBodyBytes: 1024 * 1024 },
+		stats: { enabled: false },
 		tools: [{ name: "web-tool", key: TOOL_KEY }],
 		...overrides,
 	});
@@ -585,4 +595,254 @@ test("upstream.baseUrl 带路径前缀时正确拼接", async (t: TestContext) =
 		lastRequest(upstream).url,
 		"/inference/go/openai/v1/chat/completions",
 	);
+});
+
+interface StatsSummaryJson {
+	enabled?: boolean;
+	generatedAt?: string;
+	days?: number | null;
+	tool?: string | null;
+	totals: Record<string, number | null>;
+	byKey: Array<Record<string, unknown>>;
+	byModel: Array<Record<string, unknown>>;
+	byDay: Array<Record<string, unknown>>;
+}
+
+async function tempStatsDir(t: TestContext): Promise<string> {
+	const dir = await mkdtemp(join(tmpdir(), "ocproxy-stats-http-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+async function waitForStats(
+	ctx: InferenceContext,
+	predicate: (body: StatsSummaryJson) => boolean,
+	query = "",
+): Promise<StatsSummaryJson> {
+	for (let attempt = 0; attempt < 100; attempt += 1) {
+		const response = await fetch(`${ctx.proxy.url}/stats${query}`);
+		const body = (await response.json()) as StatsSummaryJson;
+		if (response.ok && predicate(body)) return body;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	throw new Error("等待 /stats 超时");
+}
+
+test("非流式响应记录 usage，并按工具 key 汇总到 /stats", async (t: TestContext) => {
+	const dir = await tempStatsDir(t);
+	const usageFile = join(dir, "usage.jsonl");
+	const ctx = await setup(t, {
+		configOverrides: { stats: { enabled: true, file: usageFile } },
+		handler: (_req, res) => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					id: "chatcmpl-test",
+					choices: [{ message: { role: "assistant", content: "hi" } }],
+					usage: {
+						prompt_tokens: 2000,
+						completion_tokens: 40,
+						cost: 0.001,
+						opencode: {
+							billing_source: "go",
+							list_cost: 0.01,
+							allowance: 0.02,
+							tokens: {
+								input: 120,
+								output: 30,
+								reasoning: 5,
+								cache_read: 800,
+								cache_write_5m: 2,
+								cache_write_1h: 3,
+							},
+						},
+					},
+				}),
+			);
+		},
+	});
+
+	const response = await inference(ctx, "/v1/chat/completions", {
+		body: { model: "glm-5.3", messages: [{ role: "user", content: "hi" }] },
+	});
+	assert.equal(response.status, 200);
+	await response.text();
+
+	const stats = await waitForStats(ctx, (body) => body.totals.requests === 1);
+	assert.equal(stats.enabled, true);
+	assert.equal(stats.totals.ok, 1);
+	assert.equal(stats.totals.failed, 0);
+	assert.equal(stats.totals.aborted, 0);
+	assert.equal(stats.totals.usageRequests, 1);
+	assert.equal(stats.totals.cacheHitRequests, 1);
+	assert.equal(stats.totals.uncachedInput, 120);
+	assert.equal(stats.totals.cacheRead, 800);
+	assert.equal(stats.totals.cacheWrite, 5);
+	assert.equal(stats.totals.cacheWrite5m, 2);
+	assert.equal(stats.totals.cacheWrite1h, 3);
+	assert.equal(stats.totals.output, 30);
+	assert.equal(stats.totals.reasoning, 5);
+	assert.equal(stats.totals.total, 955);
+	assert.equal(stats.totals.cost, 0.001);
+	assert.equal(stats.totals.listCost, 0.01);
+	assert.equal(stats.totals.allowance, 0.02);
+	const rate = stats.totals.cacheHitRate;
+	assert.ok(typeof rate === "number" && Math.abs(rate - 800 / 925) < 1e-9);
+	assert.equal(stats.byKey.length, 1);
+	assert.equal(stats.byKey[0].tool, "web-tool");
+	assert.equal(stats.byKey[0].keyMask, maskKey(TOOL_KEY));
+	assert.equal(stats.byKey[0].requests, 1);
+	assert.equal(stats.byKey[0].total, 955);
+	assert.equal(stats.byModel[0].key, "glm-5.3");
+	assert.equal(stats.byDay.length, 1);
+
+	const statsResponse = await fetch(`${ctx.proxy.url}/stats`);
+	assert.equal(statsResponse.headers.get("access-control-allow-origin"), null);
+
+	const records = await readUsageRecords(usageFile);
+	assert.equal(records.length, 1);
+	const record = records[0];
+	assert.equal(record.tool, "web-tool");
+	assert.equal(record.keyMask, maskKey(TOOL_KEY));
+	assert.equal(record.model, "glm-5.3");
+	assert.equal(record.api, "openai");
+	assert.equal(record.stream, false);
+	assert.equal(record.status, 200);
+	assert.equal(record.ok, true);
+	assert.equal(record.aborted, false);
+	assert.equal(record.usage?.uncachedInput, 120);
+	assert.equal(record.usage?.cacheRead, 800);
+	assert.equal(record.usage?.total, 955);
+	const rawUsage = await readFile(usageFile, "utf8");
+	assert.ok(!rawUsage.includes(TOOL_KEY));
+
+	const filtered = await waitForStats(
+		ctx,
+		(body) => body.totals.requests === 1,
+		"?tool=web-tool",
+	);
+	assert.equal(filtered.tool, "web-tool");
+	const none = await waitForStats(
+		ctx,
+		(body) => body.totals.requests === 0,
+		"?tool=missing",
+	);
+	assert.deepEqual(none.byKey, []);
+	const invalid = await fetch(`${ctx.proxy.url}/stats?days=0`);
+	assert.equal(invalid.status, 400);
+	const invalidBody = await responseJson(invalid);
+	assert.equal(invalidBody.error?.code, "invalid_days");
+});
+
+test("流式 Chat Completions 自动补 include_usage 并采集 SSE usage", async (t: TestContext) => {
+	const dir = await tempStatsDir(t);
+	const usageFile = join(dir, "usage.jsonl");
+	const ctx = await setup(t, {
+		configOverrides: { stats: { enabled: true, file: usageFile } },
+		handler: (_req, res) => {
+			res.writeHead(200, {
+				"content-type": "text/event-stream",
+				"cache-control": "no-cache",
+			});
+			res.write('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n');
+			res.write(
+				`data: ${JSON.stringify({
+					choices: [],
+					usage: {
+						prompt_tokens: 1500,
+						completion_tokens: 100,
+						total_tokens: 1600,
+						opencode: {
+							tokens: {
+								input: 300,
+								output: 100,
+								reasoning: 0,
+								cache_read: 1200,
+								cache_write_5m: 0,
+								cache_write_1h: 0,
+							},
+						},
+					},
+				})}\n\n`,
+			);
+			res.end("data: [DONE]\n\n");
+		},
+	});
+
+	const response = await inference(ctx, "/v1/chat/completions", {
+		body: {
+			model: "glm-5.3",
+			messages: [{ role: "user", content: "hi" }],
+			stream: true,
+		},
+	});
+	assert.equal(response.status, 200);
+	const text = await response.text();
+	assert.match(text, /\[DONE\]/);
+	const forwarded = JSON.parse(
+		lastRequest(ctx.upstream).body.toString("utf8"),
+	) as { stream_options?: { include_usage?: boolean } };
+	assert.equal(forwarded.stream_options?.include_usage, true);
+
+	const stats = await waitForStats(ctx, (body) => body.totals.requests === 1);
+	assert.equal(stats.totals.usageRequests, 1);
+	assert.equal(stats.totals.uncachedInput, 300);
+	assert.equal(stats.totals.cacheRead, 1200);
+	assert.equal(stats.totals.output, 100);
+	assert.equal(stats.totals.total, 1600);
+});
+
+test("显式 include_usage=false 不被覆盖，无 usage 的流式请求仍计入请求次数", async (t: TestContext) => {
+	const dir = await tempStatsDir(t);
+	const usageFile = join(dir, "usage.jsonl");
+	const ctx = await setup(t, {
+		configOverrides: { stats: { enabled: true, file: usageFile } },
+		handler: (_req, res) => {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n');
+			res.end("data: [DONE]\n\n");
+		},
+	});
+	const response = await inference(ctx, "/v1/chat/completions", {
+		body: {
+			model: "glm-5.3",
+			messages: [{ role: "user", content: "hi" }],
+			stream: true,
+			stream_options: { include_usage: false },
+		},
+	});
+	await response.text();
+	const forwarded = JSON.parse(
+		lastRequest(ctx.upstream).body.toString("utf8"),
+	) as { stream_options?: { include_usage?: boolean } };
+	assert.equal(forwarded.stream_options?.include_usage, false);
+
+	const stats = await waitForStats(ctx, (body) => body.totals.requests === 1);
+	assert.equal(stats.totals.ok, 1);
+	assert.equal(stats.totals.usageRequests, 0);
+	assert.equal(stats.totals.uncachedInput, 0);
+	const records = await readUsageRecords(usageFile);
+	assert.equal(records.length, 1);
+	assert.equal(records[0].usage, null);
+});
+
+test("上游错误响应计入请求次数与 failed，不计 usage", async (t: TestContext) => {
+	const dir = await tempStatsDir(t);
+	const usageFile = join(dir, "usage.jsonl");
+	const ctx = await setup(t, {
+		configOverrides: { stats: { enabled: true, file: usageFile } },
+		handler: (_req, res) => {
+			res.writeHead(429, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: { message: "slow down" } }));
+		},
+	});
+	const response = await inference(ctx, "/v1/chat/completions");
+	assert.equal(response.status, 429);
+	await response.text();
+
+	const stats = await waitForStats(ctx, (body) => body.totals.requests === 1);
+	assert.equal(stats.totals.ok, 0);
+	assert.equal(stats.totals.failed, 1);
+	assert.equal(stats.totals.usageRequests, 0);
+	assert.equal(stats.byKey[0].failed, 1);
 });

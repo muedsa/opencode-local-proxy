@@ -104,3 +104,9 @@ test("错误结构按路径家族区分", () => {
 	assert.equal(detectFamily("/v1beta/models/x:generateContent"), "gemini");
 	assert.equal(detectFamily("/v1/chat/completions"), "openai");
 });
+
+test("/stats 只允许 GET/HEAD", () => {
+	assert.equal(routeRequest("GET", "/stats").kind, "stats");
+	assert.equal(routeRequest("HEAD", "/stats").kind, "stats");
+	assert.equal(routeRequest("POST", "/stats").kind, "method-not-allowed");
+});
